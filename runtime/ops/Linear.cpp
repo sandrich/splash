@@ -45,7 +45,9 @@ LinearInput int8TileInput(const Projection &p) {
   LinearInput layout = LinearInput::Plain;
   for (const QuantizedSegment &s : p.blocks().segments) {
     const LinearInput own = s.isFloat() ? LinearInput::Plain : int8PrefillInput(s.kernelFormat());
-    if (own < LinearInput::Int8Tiles || (layout != LinearInput::Plain && own != layout)) return LinearInput::Plain;
+    if ((own != LinearInput::Int8 && own < LinearInput::Int8Tiles) ||
+        (layout != LinearInput::Plain && own != layout))
+      return LinearInput::Plain;
     layout = own;
   }
   return layout;

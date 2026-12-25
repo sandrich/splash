@@ -232,19 +232,26 @@ void GDN::addPrefill(metal::CommandGraph &graph, const metal::MetalBackend &back
   }
   const GDNGatePrefillParams params{headFlags(shape, order), tokens};
   const uint64_t heads = uint64_t{tokens} * shape.valueHeads;
-  const metal::DispatchSize groups{(heads + SPLASH_GDN_GATE_HEADS - 1) / SPLASH_GDN_GATE_HEADS, 1, 1},
-                            threads{SPLASH_GDN_GATE_HEADS / 4 * 32, 1, 1};
+  const uint64_t chunks = (heads + SPLASH_GDN_GATE_HEADS - 1) / SPLASH_GDN_GATE_HEADS;
+  // Batch 64 heads (2 chunks) per threadgroup on long prompts to halve launch overhead and reuse norm weights.
+  const uint64_t grid = chunks >= 256 ? (chunks + 1) / 2 : chunks;
+  const metal::DispatchSize groups{grid, 1, 1}, threads{SPLASH_GDN_GATE_HEADS / 4 * 32, 1, 1};
   if (output.layout == LinearInput::Plain) {
     graph.add(gate, {buffers.recurrentRows, buffers.packed, buffers.mixerNorm.buffer, buffers.hidden}, params, groups,
               threads);
     return;
   }
   const auto width = static_cast<uint32_t>(valueWidth(shape));
-  if (output.layout < LinearInput::Int8Tiles || uint64_t{output.firstRow} + tokens > output.storageRows)
-    throw std::invalid_argument("a GDN gate writes int8 rows by row tiles, inside their projection's");
+  if ((output.layout != LinearInput::Int8 && output.layout < LinearInput::Int8Tiles) ||
+      uint64_t{output.firstRow} + tokens > output.storageRows)
+    throw std::invalid_argument("a GDN gate writes int8 rows inside their projection's");
   requireBytes(output.scratch.input, gguf_prefill_int8_table_bytes(width, output.storageRows), "GDN output codes");
-  requireBytes(output.scratch.sums, gguf_int8_tiles_sums_bytes(width, output.storageRows), "GDN output scales");
-  graph.add(gate + "_codes",
+  const bool byTiles = output.layout >= LinearInput::Int8Tiles;
+  requireBytes(output.scratch.sums,
+               byTiles ? gguf_int8_tiles_sums_bytes(width, output.storageRows)
+                       : gguf_prefill_int8_scale_bytes(width, output.storageRows),
+               "GDN output scales");
+  graph.add(gate + (byTiles ? "_codes" : "_int8"),
             {buffers.recurrentRows, buffers.packed, buffers.mixerNorm.buffer, output.scratch.input,
              output.scratch.sums},
             GDNGateCodesParams{params, output.firstRow, output.storageRows, uint32_t(output.layout)}, groups, threads);

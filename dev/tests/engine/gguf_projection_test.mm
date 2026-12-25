@@ -1799,8 +1799,9 @@ void prefillInt8(MetalBackend &backend, const Linear &linear) {
   }
   // Fused formats of one layout, and of several, which quantize the rows once for each.
   for (const auto [format, other] :
-       {std::pair{GGUF_FMT_AF4G64, GGUF_FMT_AF5G64}, {GGUF_FMT_AF4G64, GGUF_FMT_AF8G64},
-        {GGUF_FMT_AF4G64, GGUF_FMT_Q80}, {GGUF_FMT_IQ3XXS, GGUF_FMT_Q4K}, {GGUF_FMT_IQ3XXS, GGUF_FMT_Q80}})
+       {std::pair{GGUF_FMT_AF4G64, GGUF_FMT_AF5G64}, {GGUF_FMT_AF4G64, GGUF_FMT_AF6G64},
+        {GGUF_FMT_AF4G64, GGUF_FMT_AF8G64}, {GGUF_FMT_AF4G64, GGUF_FMT_Q80}, {GGUF_FMT_IQ3XXS, GGUF_FMT_Q4K},
+        {GGUF_FMT_IQ3XXS, GGUF_FMT_Q80}})
     for (const uint32_t K : {1024u, 5120u}) {
       if (!takesFormat(format)) continue;
       const Tensor a = tensor(backend, Fmt(format), 512, K), b = tensor(backend, Fmt(other), 384, K),
@@ -1819,7 +1820,8 @@ void prefillInt8(MetalBackend &backend, const Linear &linear) {
     LinearInput left = LinearInput::Int8;
   };
   for (const auto &[gateFormats, upFormat, left] :
-       {Handoff{{GGUF_FMT_AF4G64}, GGUF_FMT_AF5G64}, {{GGUF_FMT_Q80}, GGUF_FMT_AF4G64, LinearInput::Int8Tiles},
+       {Handoff{{GGUF_FMT_AF4G64}, GGUF_FMT_AF5G64}, {{GGUF_FMT_AF6G64}, GGUF_FMT_AF6G64},
+        {{GGUF_FMT_Q80}, GGUF_FMT_AF4G64, LinearInput::Int8Tiles},
         {{GGUF_FMT_AF4G64}, GGUF_FMT_Q80}, {{GGUF_FMT_AF8G64}, GGUF_FMT_AF4G64, LinearInput::Int8Tiles64},
         {{GGUF_FMT_AF8G64}, GGUF_FMT_AF8G64, LinearInput::Int8Tiles64},
         {{GGUF_FMT_AF8G64}, GGUF_FMT_Q80, LinearInput::Int8Tiles64},

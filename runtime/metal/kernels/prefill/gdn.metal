@@ -319,41 +319,45 @@ GDN_PREPARE_PREFILL_ENTRY(prefill_gdn_prepare_p16512, 16, 48, 128, 10240, 16512)
 #undef GDN_PREPARE_PREFILL_ENTRY
 
 // Gates a prompt's rows. A simdgroup takes four output heads of a row, from `first` on, and hands write(x, row, first)
-// a lane's four values of each.
+// a lane's four values of each. Long prompts stride over chunks so each threadgroup amortizes launches and norm loads.
 template <uint KeyHeads, uint ValueHeads, uint HeadDim, uint ConvDim, uint PackedWidth, class W, class Write>
 inline void gdn_gate_phase(device const bfloat *recurrent, device const bfloat *packed, device const W *norm_weight,
-                           constant GDNGatePrefillParams &params, uint group, ushort lane, ushort simd_group,
-                           Write write) {
+                           constant GDNGatePrefillParams &params, uint group, uint groups, ushort lane,
+                           ushort simd_group, Write write) {
   constexpr uint Heads = kInt8TileSpans;
   static_assert(HeadDim == 128 && ValueHeads % Heads == 0, "a span is an output head");
-  const uint task = group * SPLASH_GDN_GATE_HEADS + simd_group * Heads, row = task / ValueHeads,
-             first = task % ValueHeads;
-  if (row >= params.rows) return;
   const bool tiled = params.flags & GDN_TILED_HEADS, sigmoid_gate = params.flags & GDN_SIGMOID_GATE;
-  bfloat4 x[Heads];
+  const float4 weight = float4(reinterpret_cast<device const vec<W, 4> *>(norm_weight)[lane]);
+  const uint total_chunks = (params.rows * ValueHeads + SPLASH_GDN_GATE_HEADS - 1) / SPLASH_GDN_GATE_HEADS;
+  for (uint chunk = group; chunk < total_chunks; chunk += groups) {
+    const uint task = chunk * SPLASH_GDN_GATE_HEADS + simd_group * Heads, row = task / ValueHeads,
+               first = task % ValueHeads;
+    if (row >= params.rows) break;
+    bfloat4 x[Heads];
 #pragma unroll
-  for (uint h = 0; h < Heads; ++h) {
-    const uint head = gdn_value_head<KeyHeads, ValueHeads>(first + h, tiled);
-    device const bfloat *values = recurrent + (ulong(row) * ValueHeads + head) * HeadDim,
-                        *gates = packed + ulong(row) * PackedWidth + ConvDim + head * HeadDim;
-    x[h] = gdn_gated_norm(float4(bfloat4(values[lane], values[32 + lane], values[64 + lane], values[96 + lane])),
-                          float4(reinterpret_cast<device const bfloat4 *>(values)[lane]),
-                          float4(reinterpret_cast<device const vec<W, 4> *>(norm_weight)[lane]),
-                          float4(reinterpret_cast<device const bfloat4 *>(gates)[lane]), sigmoid_gate);
+    for (uint h = 0; h < Heads; ++h) {
+      const uint head = gdn_value_head<KeyHeads, ValueHeads>(first + h, tiled);
+      device const bfloat *values = recurrent + (ulong(row) * ValueHeads + head) * HeadDim,
+                          *gates = packed + ulong(row) * PackedWidth + ConvDim + head * HeadDim;
+      x[h] = gdn_gated_norm(float4(bfloat4(values[lane], values[32 + lane], values[64 + lane], values[96 + lane])),
+                            float4(reinterpret_cast<device const bfloat4 *>(values)[lane]), weight,
+                            float4(reinterpret_cast<device const bfloat4 *>(gates)[lane]), sigmoid_gate);
+    }
+    write(x, row, first);
   }
-  write(x, row, first);
 }
 
-// The gate in bf16 and, as _codes, in int8 for an output projection that alone reads its rows. W: the norm weights'
-// stored type (float: a GGUF's F32 norms, _f32).
+// The gate in bf16, in int8 row tiles (_codes), and in int8 64-group rows (_int8) for an output projection that alone
+// reads its rows. W: the norm weights' stored type (float: a GGUF's F32 norms, _f32).
 #define GDN_GATE_PREFILL_ENTRY(Name, KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth, W)                           \
   kernel void Name(device const bfloat *recurrent [[buffer(0)]], device const bfloat *packed [[buffer(1)]],            \
                    device const W *norm_weight [[buffer(2)]], device bfloat *hidden [[buffer(3)]],                     \
                    constant GDNGatePrefillParams &params [[buffer(4)]],                                                \
-                   uint group [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]],             \
+                   uint group [[threadgroup_position_in_grid]], uint groups [[threadgroups_per_grid]],                 \
+                   ushort lane [[thread_index_in_simdgroup]],                                                          \
                    ushort simd_group [[simdgroup_index_in_threadgroup]]) {                                             \
     gdn_gate_phase<KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth>(                                               \
-        recurrent, packed, norm_weight, params, group, lane, simd_group,                                               \
+        recurrent, packed, norm_weight, params, group, groups, lane, simd_group,                                       \
         [&](thread const bfloat4 (&x)[kInt8TileSpans], uint row, uint first) {                                         \
           device bfloat *heads = hidden + (ulong(row) * ValueHeads + first) * HeadDim;                                 \
           for (uint h = 0; h < kInt8TileSpans; ++h)                                                                    \
@@ -363,13 +367,41 @@ inline void gdn_gate_phase(device const bfloat *recurrent, device const bfloat *
   kernel void Name##_codes(device const bfloat *recurrent [[buffer(0)]], device const bfloat *packed [[buffer(1)]],    \
                            device const W *norm_weight [[buffer(2)]], device uint *codes [[buffer(3)]],                \
                            device uint *scales [[buffer(4)]], constant GDNGateCodesParams &params [[buffer(5)]],       \
-                           uint group [[threadgroup_position_in_grid]], ushort lane [[thread_index_in_simdgroup]],     \
+                           uint group [[threadgroup_position_in_grid]], uint groups [[threadgroups_per_grid]],         \
+                           ushort lane [[thread_index_in_simdgroup]],                                                  \
                            ushort simd_group [[simdgroup_index_in_threadgroup]]) {                                     \
     const Int8TileRows rows{codes, scales, ValueHeads * HeadDim, params.storage_rows, params.scale_inputs};            \
     gdn_gate_phase<KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth>(                                               \
-        recurrent, packed, norm_weight, params.gate, group, lane, simd_group,                                          \
+        recurrent, packed, norm_weight, params.gate, group, groups, lane, simd_group,                                  \
         [&](thread const bfloat4 (&x)[kInt8TileSpans], uint row, uint first) {                                         \
           rows.write(x, params.first_row + row, first, lane);                                                          \
+        });                                                                                                            \
+  }                                                                                                                    \
+  kernel void Name##_int8(device const bfloat *recurrent [[buffer(0)]], device const bfloat *packed [[buffer(1)]],     \
+                          device const W *norm_weight [[buffer(2)]], device char *codes [[buffer(3)]],                 \
+                          device float2 *scales [[buffer(4)]], constant GDNGateCodesParams &params [[buffer(5)]],      \
+                          uint group [[threadgroup_position_in_grid]], uint groups [[threadgroups_per_grid]],          \
+                          ushort lane [[thread_index_in_simdgroup]],                                                   \
+                          ushort simd_group [[simdgroup_index_in_threadgroup]]) {                                      \
+    static_assert(HeadDim == 2 * GGUF_PREFILL_INT8_GROUP, "each head holds two int8 groups");                          \
+    threadgroup bfloat staged[SPLASH_GDN_GATE_HEADS / kInt8TileSpans][HeadDim];                                        \
+    threadgroup bfloat *sg_buf = staged[simd_group];                                                                   \
+    constexpr uint Width = ValueHeads * HeadDim;                                                                       \
+    gdn_gate_phase<KeyHeads, ValueHeads, HeadDim, ConvDim, PackedWidth>(                                               \
+        recurrent, packed, norm_weight, params.gate, group, groups, lane, simd_group,                                  \
+        [&](thread const bfloat4 (&x)[kInt8TileSpans], uint row, uint first) {                                         \
+          const uint r = params.first_row + row;                                                                       \
+          for (uint h = 0; h < kInt8TileSpans; ++h) {                                                                  \
+            reinterpret_cast<threadgroup bfloat4 *>(sg_buf)[lane] = x[h];                                              \
+            simdgroup_barrier(mem_flags::mem_threadgroup);                                                             \
+            const uint g = (first + h) * 2 + lane / 16;                                                                \
+            const ulong group_off = ulong(r) * Width + g * GGUF_PREFILL_INT8_GROUP;                                    \
+            threadgroup const bfloat *src = sg_buf + (lane / 16) * GGUF_PREFILL_INT8_GROUP;                            \
+            Int8Rows::write([src](uint i) { return src[i]; }, true,                                                    \
+                            reinterpret_cast<device uint *>(codes + group_off),                                        \
+                            reinterpret_cast<device uint2 *>(scales) + ulong(g) * params.storage_rows + r, lane);      \
+            simdgroup_barrier(mem_flags::mem_threadgroup);                                                             \
+          }                                                                                                            \
         });                                                                                                            \
   }
 
